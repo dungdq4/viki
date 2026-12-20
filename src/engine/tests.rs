@@ -487,3 +487,39 @@ fn test_38_macro_accent_insensitive_search_unikey_import_and_hints() {
         ShortcutHint::UpdateExisting(_)
     ));
 }
+
+#[test]
+fn test_39_telex_smart_brackets_o_horn_and_u_horn() {
+    // `[` -> `ơ`, `]` -> `ư`, `{` -> `Ơ`, `}` -> `Ư`
+    assert_eq!(telex_old("["), "ơ");
+    assert_eq!(telex_old("]"), "ư");
+    assert_eq!(telex_old("{"), "Ơ");
+    assert_eq!(telex_old("}"), "Ư");
+
+    // Ghép âm tiết tiếng Việt tự nhiên (bao gồm `][` -> `ươ`, `thu[r` -> `thuở`, `qu[` -> `quơ`)
+    assert_eq!(telex_old("m[is"), "mới");
+    assert_eq!(telex_old("t]f"), "từ");
+    assert_eq!(telex_old("nh]ng"), "nhưng");
+    assert_eq!(telex_old("ng][if"), "người");
+    assert_eq!(telex_old("dd][ngf"), "đường");
+    assert_eq!(telex_old("}[cs"), "Ước");
+    assert_eq!(telex_old("thu[r"), "thuở");
+    assert_eq!(telex_old("qu["), "quơ");
+
+    // Hoàn tác khi gõ lặp phím ngoặc
+    assert_eq!(telex_old("[["), "[");
+    assert_eq!(telex_old("]]"), "]");
+    assert_eq!(telex_old("{{"), "{");
+    assert_eq!(telex_old("}}"), "}");
+    assert_eq!(telex_old("m[["), "m[");
+    assert_eq!(telex_old("t]]"), "t]");
+
+    // Phát hiện thông minh: tự động bảo toàn ngoặc vuông trong cú pháp lập trình
+    assert_eq!(telex_old("arr[0]"), "arr[0]");
+    assert_eq!(telex_old("vec[i]"), "vec[i]");
+    assert_eq!(telex_old("a[i]"), "a[i]");
+    assert_eq!(telex_old("x[i]"), "x[i]");
+
+    // Trong chế độ VNI, `[` và `]` không bị biến đổi
+    assert_eq!(vni_old("[test]"), "[test]");
+}

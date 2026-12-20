@@ -15,9 +15,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN,
     VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_6, VK_OEM_COMMA, VK_OEM_PERIOD, VK_PRIOR,
-    VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_PERIOD,
+    VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, PostThreadMessageW,
@@ -356,8 +356,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
             return false;
         }
 
-        // Kích hoạt bung Gõ tắt khi gõ dấu câu kết thúc từ (`. , ; : ! ? ) ] }`)
-        if let Some(punct_ch) = translate_vk_to_trigger_punct(vk, shift_down) {
+        // 7. Kích hoạt bung Gõ tắt khi gõ dấu câu kết thúc từ (`. , ; : ! ? ) ] }`)
+        // Lưu ý: ở chế độ Tiếng Việt Telex, `[`/`{` (`VK_OEM_4`) và `]`/`}` (`VK_OEM_6`) là phím tắt `ơ`/`ư` nên đi vào Core Engine.
+        let telex_brackets_active = vn_enabled && method == InputMethod::Telex;
+        if let Some(punct_ch) =
+            translate_vk_to_trigger_punct(vk, shift_down, telex_brackets_active)
+        {
             if macro_active
                 && try_trigger_macro_with_char(&mut st, vn_enabled, method, Some(punct_ch), None)
             {
@@ -369,7 +373,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         }
 
         let caps_on = (GetKeyState(VK_CAPITAL as i32) & 0x0001) != 0;
-        let Some(ch) = translate_vk_to_ascii(vk, shift_down, caps_on) else {
+        let Some(ch) = translate_vk_to_ascii(vk, shift_down, caps_on, telex_brackets_active) else {
             st.engine.reset();
             return false;
         };
@@ -518,7 +522,11 @@ fn is_navigation_or_boundary_vk(vk: u16) -> bool {
 }
 
 #[inline]
-fn translate_vk_to_trigger_punct(vk: u16, shift_down: bool) -> Option<char> {
+fn translate_vk_to_trigger_punct(
+    vk: u16,
+    shift_down: bool,
+    telex_brackets_active: bool,
+) -> Option<char> {
     match (vk, shift_down) {
         (VK_OEM_COMMA, false) => Some(','),
         (VK_OEM_PERIOD, false) => Some('.'),
@@ -527,14 +535,19 @@ fn translate_vk_to_trigger_punct(vk: u16, shift_down: bool) -> Option<char> {
         (VK_OEM_2, true) => Some('?'),
         (0x31, true) => Some('!'),
         (0x30, true) => Some(')'),
-        (VK_OEM_6, false) => Some(']'),
-        (VK_OEM_6, true) => Some('}'),
+        (VK_OEM_6, false) if !telex_brackets_active => Some(']'),
+        (VK_OEM_6, true) if !telex_brackets_active => Some('}'),
         _ => None,
     }
 }
 
 #[inline]
-fn translate_vk_to_ascii(vk: u16, shift_down: bool, caps_lock: bool) -> Option<char> {
+fn translate_vk_to_ascii(
+    vk: u16,
+    shift_down: bool,
+    caps_lock: bool,
+    telex_brackets_active: bool,
+) -> Option<char> {
     if (0x41..=0x5A).contains(&vk) {
         let is_upper = shift_down ^ caps_lock;
         let base = (vk as u8) - b'A';
@@ -543,6 +556,15 @@ fn translate_vk_to_ascii(vk: u16, shift_down: bool, caps_lock: bool) -> Option<c
     }
     if (0x30..=0x39).contains(&vk) && !shift_down {
         return Some((vk as u8) as char);
+    }
+    if telex_brackets_active {
+        let is_upper = shift_down ^ caps_lock;
+        if vk == VK_OEM_4 {
+            return Some(if is_upper { '{' } else { '[' });
+        }
+        if vk == VK_OEM_6 {
+            return Some(if is_upper { '}' } else { ']' });
+        }
     }
     None
 }

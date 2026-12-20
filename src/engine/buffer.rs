@@ -13,6 +13,7 @@ pub struct SyllableBuffer {
     raw_keys: Vec<char>,
     displayed: String,
     overflowed: bool,
+    last_boundary_char: Option<char>,
 }
 
 impl SyllableBuffer {
@@ -21,6 +22,7 @@ impl SyllableBuffer {
             raw_keys: Vec::with_capacity(MAX_BUFFER_LEN),
             displayed: String::with_capacity(MAX_BUFFER_LEN * 2),
             overflowed: false,
+            last_boundary_char: None,
         }
     }
 
@@ -29,6 +31,7 @@ impl SyllableBuffer {
         self.raw_keys.clear();
         self.displayed.clear();
         self.overflowed = false;
+        self.last_boundary_char = None;
     }
 
     #[inline]
@@ -44,7 +47,7 @@ impl SyllableBuffer {
     #[inline]
     pub fn is_word_char(ch: char, method: InputMethod) -> bool {
         match method {
-            InputMethod::Telex => ch.is_ascii_alphabetic(),
+            InputMethod::Telex => ch.is_ascii_alphabetic() || matches!(ch, '[' | ']' | '{' | '}'),
             InputMethod::Vni => ch.is_ascii_alphanumeric(),
         }
     }
@@ -52,8 +55,22 @@ impl SyllableBuffer {
     pub fn feed_key(&mut self, ch: char, method: InputMethod, tone_style: ToneStyle) -> EngineAction {
         if !Self::is_word_char(ch, method) {
             self.reset();
+            if !ch.is_whitespace() {
+                self.last_boundary_char = Some(ch);
+            }
             return EngineAction::PassThrough;
         }
+        // Phát hiện thông minh: nếu ngay trước `]` / `}` là chữ số (vd `arr[0]`, `[2026]`) không có khoảng trắng,
+        // giữ nguyên dấu đóng ngoặc thay vì chuyển thành `ư`/`Ư`.
+        if method == InputMethod::Telex
+            && self.raw_keys.is_empty()
+            && matches!(ch, ']' | '}')
+            && self.last_boundary_char.is_some_and(|c| c.is_ascii_digit())
+        {
+            self.last_boundary_char = Some(ch);
+            return EngineAction::PassThrough;
+        }
+        self.last_boundary_char = None;
         if method == InputMethod::Vni && self.raw_keys.is_empty() && ch.is_ascii_digit() {
             return EngineAction::PassThrough;
         }
@@ -319,6 +336,8 @@ enum LastModifier {
     Breve,
     Horn,
     StandaloneW(char),
+    BracketO(char),
+    BracketU(char),
     Tone(Tone),
     ClearTone,
 }
@@ -350,6 +369,7 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
     let mut tone = Tone::None;
 
     let (mut esc_d, mut esc_circ, mut esc_w, mut esc_tone) = (false, false, false, false);
+    let (mut esc_bracket_o, mut esc_bracket_u) = (false, false);
     let (mut esc_tone_before_vowel, mut any_escaped, mut cleared_tone) = (false, false, false);
     let mut has_transform = false;
     let mut last_mod = LastModifier::None;
@@ -358,7 +378,12 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
         let lower = ch.to_ascii_lowercase();
 
         if !literal_tail.is_empty() {
-            if esc_tone && matches!(lower, 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+            if esc_tone
+                && matches!(
+                    lower,
+                    'a' | 'e' | 'i' | 'o' | 'u' | 'y' | '[' | ']' | '{' | '}'
+                )
+            {
                 esc_tone_before_vowel = true;
             }
             literal_tail.push(ch);
@@ -368,6 +393,46 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
 
         match method {
             InputMethod::Telex => {
+                // 0. Phím tắt thông minh `[` / `{` -> `ơ` / `Ơ` và `]` / `}` -> `ư` / `Ư` (gõ lặp `[[` -> `[`, `]]` -> `]`).
+                if matches!(ch, '[' | '{') && !esc_bracket_o {
+                    if let LastModifier::BracketO(orig_ch) = last_mod {
+                        if let Some(last_slot) = slots.last_mut() {
+                            *last_slot = LetterSlot::new(orig_ch);
+                        }
+                        esc_bracket_o = true;
+                        any_escaped = true;
+                        sync_transform_flag(&slots, tone, &mut has_transform);
+                        last_mod = LastModifier::None;
+                        continue;
+                    }
+                    let mut o_slot = LetterSlot::new(if ch == '{' { 'O' } else { 'o' });
+                    o_slot.mark = VowelMark::Horn;
+                    slots.push(o_slot);
+                    has_transform = true;
+                    last_mod = LastModifier::BracketO(ch);
+                    continue;
+                }
+
+                if matches!(ch, ']' | '}') && !esc_bracket_u {
+                    if let LastModifier::BracketU(orig_ch) = last_mod {
+                        if let Some(last_slot) = slots.last_mut() {
+                            *last_slot = LetterSlot::new(orig_ch);
+                        }
+                        esc_bracket_u = true;
+                        any_escaped = true;
+                        sync_transform_flag(&slots, tone, &mut has_transform);
+                        last_mod = LastModifier::None;
+                        continue;
+                    }
+                    let mut u_slot = LetterSlot::new(if ch == '}' { 'U' } else { 'u' });
+                    u_slot.mark = VowelMark::Horn;
+                    u_slot.explicit_horn = true;
+                    slots.push(u_slot);
+                    has_transform = true;
+                    last_mod = LastModifier::BracketU(ch);
+                    continue;
+                }
+
                 // 1. `dd` -> `đ`, lặp `ddd` -> `dd`
                 if lower == 'd' && !slots.is_empty() && slots[0].base == 'd' && !esc_d {
                     let only_d = slots.len() == 1;
