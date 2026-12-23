@@ -1,4 +1,5 @@
 pub mod buffer;
+pub mod english_dict;
 pub mod macro_table;
 pub mod phonology;
 

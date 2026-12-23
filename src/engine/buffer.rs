@@ -1,3 +1,4 @@
+use super::english_dict::is_english_word;
 use super::macro_table::{MacroContext, MacroExpansion, MacroTable};
 use super::phonology::{
     compose_consonant, compose_vowel, decompose_char, is_valid_vietnamese_syllable,
@@ -13,6 +14,7 @@ pub struct SyllableBuffer {
     raw_keys: Vec<char>,
     displayed: String,
     overflowed: bool,
+    bypass_word: bool,
     last_boundary_char: Option<char>,
 }
 
@@ -22,6 +24,7 @@ impl SyllableBuffer {
             raw_keys: Vec::with_capacity(MAX_BUFFER_LEN),
             displayed: String::with_capacity(MAX_BUFFER_LEN * 2),
             overflowed: false,
+            bypass_word: false,
             last_boundary_char: None,
         }
     }
@@ -31,6 +34,7 @@ impl SyllableBuffer {
         self.raw_keys.clear();
         self.displayed.clear();
         self.overflowed = false;
+        self.bypass_word = false;
         self.last_boundary_char = None;
     }
 
@@ -79,10 +83,19 @@ impl SyllableBuffer {
             self.displayed.push(ch);
             return EngineAction::PassThrough;
         }
+        if self.bypass_word {
+            self.raw_keys.push(ch);
+            self.displayed.push(ch);
+            return EngineAction::PassThrough;
+        }
 
         let old_displayed = self.displayed.clone();
         self.raw_keys.push(ch);
-        self.displayed = evaluate_raw_keys(&self.raw_keys, method, tone_style).rendered;
+        let eval = evaluate_raw_keys(&self.raw_keys, method, tone_style);
+        self.displayed = eval.rendered;
+        if eval.should_bypass {
+            self.bypass_word = true;
+        }
 
         compute_minimal_diff(&old_displayed, &self.displayed, Some(ch))
     }
@@ -92,6 +105,14 @@ impl SyllableBuffer {
             self.displayed.pop();
             if self.displayed.is_empty() {
                 self.overflowed = false;
+            }
+            return EngineAction::PassThrough;
+        }
+        if self.bypass_word {
+            self.displayed.pop();
+            self.raw_keys.pop();
+            if self.displayed.is_empty() {
+                self.reset();
             }
             return EngineAction::PassThrough;
         }
@@ -231,6 +252,7 @@ impl SyllableBuffer {
 struct EvalResult {
     rendered: String,
     parsed: Option<ParsedSyllable>,
+    should_bypass: bool,
 }
 
 /// Chuyển tiền tố `dd...` (Telex) hoặc `d9...` (VNI) ở các từ viết tắt toàn phụ âm (như `ddc` -> `đc`, `DDH` -> `ĐH`)
@@ -352,7 +374,11 @@ enum MarkTarget {
 fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneStyle) -> EvalResult {
     let raw_string: String = raw_keys.iter().collect();
     if raw_keys.is_empty() {
-        return EvalResult { rendered: raw_string, parsed: None };
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass: false,
+        };
     }
 
     // Bảo vệ các từ tiếng Anh mở đầu bằng `w` + nguyên âm (`windows`, `win`, `was`, `web`, `work`).
@@ -361,7 +387,11 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
         && matches!(raw_keys[0], 'w' | 'W')
         && matches!(raw_keys[1].to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y')
     {
-        return EvalResult { rendered: raw_string, parsed: None };
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass: true,
+        };
     }
 
     let mut slots: Vec<LetterSlot> = Vec::with_capacity(raw_keys.len());
@@ -378,7 +408,12 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
         let lower = ch.to_ascii_lowercase();
 
         if !literal_tail.is_empty() {
+            // Chỉ khôi phục nguyên bản hai phím thanh lặp (như `issue`, `offer`, `error`, `array`)
+            // khi nguyên âm xuất hiện NGAY SAU cặp phím đó (`literal_tail.len() == 1`).
+            // Nếu người dùng gõ lặp để thoát dấu trước phụ âm (`dasshboard`, `reffresh`),
+            // tuyệt đối không tự chèn lại phím bị nhân đôi khi gặp nguyên âm ở âm tiết sau.
             if esc_tone
+                && literal_tail.len() == 1
                 && matches!(
                     lower,
                     'a' | 'e' | 'i' | 'o' | 'u' | 'y' | '[' | ']' | '{' | '}'
@@ -706,33 +741,65 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
         }
     }
 
+    if method == InputMethod::Telex && is_english_word(&raw_string) {
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass: true,
+        };
+    }
+
     if esc_tone_before_vowel {
-        return EvalResult { rendered: raw_string, parsed: None };
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass: true,
+        };
     }
 
     if any_escaped && !literal_tail.is_empty() {
         if esc_d && slots.len() == 1 && slots[0].base == 'd' {
             let mut out = render_plain_slots(&slots);
             out.extend(literal_tail);
-            return EvalResult { rendered: out, parsed: None };
+            return EvalResult {
+                rendered: out,
+                parsed: None,
+                should_bypass: false,
+            };
         }
         if let Some(parsed) = split_syllable(&slots, tone) {
             if is_valid_vietnamese_syllable(&parsed) {
                 let mut out = render_syllable(&parsed, tone_style);
                 out.extend(literal_tail);
-                return EvalResult { rendered: out, parsed: Some(parsed) };
+                return EvalResult {
+                    rendered: out,
+                    parsed: Some(parsed),
+                    should_bypass: false,
+                };
             }
         }
-        return EvalResult { rendered: raw_string, parsed: None };
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass: true,
+        };
     }
 
     if !literal_tail.is_empty() {
         if !has_transform {
             let mut out = render_plain_slots(&slots);
             out.extend(literal_tail);
-            return EvalResult { rendered: out, parsed: None };
+            return EvalResult {
+                rendered: out,
+                parsed: None,
+                should_bypass: false,
+            };
         }
-        return EvalResult { rendered: raw_string, parsed: None };
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass: true,
+        };
     }
 
     if !has_transform && cleared_tone {
@@ -741,19 +808,40 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
                 return EvalResult {
                     rendered: render_syllable(&parsed, tone_style),
                     parsed: Some(parsed),
+                    should_bypass: false,
                 };
             }
         }
-        return EvalResult { rendered: raw_string, parsed: None };
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass: true,
+        };
     }
 
     if !has_transform {
         let out = if any_escaped { render_plain_slots(&slots) } else { raw_string };
-        return EvalResult { rendered: out, parsed: split_syllable(&slots, tone) };
+        let parsed = split_syllable(&slots, tone);
+        let should_bypass = method == InputMethod::Telex
+            && !any_escaped
+            && parsed
+                .as_ref()
+                .is_none_or(|p| has_definitive_non_vn_final(&p.end_slots));
+        return EvalResult {
+            rendered: out,
+            parsed,
+            should_bypass,
+        };
     }
 
-    if method == InputMethod::Telex && is_english_st_pattern(raw_keys, &slots, tone) {
-        return EvalResult { rendered: raw_string, parsed: None };
+    if method == InputMethod::Telex
+        && (is_english_st_pattern(raw_keys, &slots, tone) || is_english_word(&raw_string))
+    {
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass: true,
+        };
     }
 
     if let Some(parsed) = split_syllable(&slots, tone) {
@@ -761,11 +849,36 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
             return EvalResult {
                 rendered: render_syllable(&parsed, tone_style),
                 parsed: Some(parsed),
+                should_bypass: false,
             };
         }
+        let should_bypass =
+            method == InputMethod::Telex && has_definitive_non_vn_final(&parsed.end_slots);
+        return EvalResult {
+            rendered: raw_string,
+            parsed: None,
+            should_bypass,
+        };
     }
 
-    EvalResult { rendered: raw_string, parsed: None }
+    EvalResult {
+        rendered: raw_string,
+        parsed: None,
+        should_bypass: method == InputMethod::Telex,
+    }
+}
+
+/// Kiểm tra cụm phụ âm cuối có chứa ký tự chắc chắn không thể tồn tại ở cuối âm tiết tiếng Việt
+/// (ví dụ `h` đứng đơn lẻ trong `dash`/`push`/`hash`, hoặc `b, f, j, l, q, r, s, v, w, x, z`).
+fn has_definitive_non_vn_final(end_slots: &[LetterSlot]) -> bool {
+    for (i, slot) in end_slots.iter().enumerate() {
+        match slot.base {
+            'b' | 'f' | 'j' | 'l' | 'q' | 'r' | 's' | 'v' | 'w' | 'x' | 'z' => return true,
+            'h' if i == 0 || !matches!(end_slots[i - 1].base, 'c' | 'n') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 #[inline]

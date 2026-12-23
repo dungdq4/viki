@@ -523,3 +523,117 @@ fn test_39_telex_smart_brackets_o_horn_and_u_horn() {
     // Trong chế độ VNI, `[` và `]` không bị biến đổi
     assert_eq!(vni_old("[test]"), "[test]");
 }
+
+#[test]
+fn test_40_english_sh_and_dashboard_bypass_locked() {
+    for word in [
+        "dashboard", "dash", "hash", "bash", "push", "cash", "wish", "fish", "flash", "crash",
+        "english", "refresh", "register", "developer", "localhost", "assert", "response",
+        "request", "return", "branch", "switch", "fetch", "tests",
+    ] {
+        assert_eq!(
+            telex_old(word),
+            word,
+            "Từ tiếng Anh `{word}` không được bị biến dạng hoặc nhảy thêm ký tự"
+        );
+    }
+
+    // Sau khi gặp `dash` (không thể là âm tiết tiếng Việt), toàn bộ phím sau `b, o, a, r, d`
+    // phải đi thẳng `PassThrough` để tránh `SendInput` lặp ký tự trên trình duyệt/Electron.
+    let mut engine = Engine::new();
+    for ch in "dash".chars() {
+        let _ = engine.feed_key(ch, InputMethod::Telex, ToneStyle::Old);
+    }
+    for ch in "board".chars() {
+        let action = engine.feed_key(ch, InputMethod::Telex, ToneStyle::Old);
+        assert_eq!(
+            action,
+            EngineAction::PassThrough,
+            "Ký tự `{ch}` sau `dash` phải được PassThrough"
+        );
+    }
+    assert_eq!(engine.displayed(), "dashboard");
+
+    // Xóa lùi (Backspace) trong từ đã khóa raw phải giữ nguyên `PassThrough` và không biến thành `dá`.
+    assert_eq!(telex_old("dashboard\x08\x08"), "dashboa");
+    assert_eq!(telex_old("dashboard\x08\x08\x08\x08\x08\x08"), "das");
+}
+
+#[test]
+fn test_41_english_dictionary_integrity_and_lookup() {
+    use super::english_dict::{english_words, is_english_word};
+
+    let words = english_words();
+    assert!(
+        words.len() >= 10_000,
+        "Từ điển tiếng Anh phải có ít nhất 10.000 từ (hiện có {})",
+        words.len()
+    );
+
+    // Đảm bảo từ điển được sắp xếp tăng dần tuyệt đối, chữ thường ASCII và không trùng lặp
+    for pair in words.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "Từ điển tiếng Anh chưa sắp xếp hoặc bị trùng: `{}` vs `{}`",
+            pair[0],
+            pair[1]
+        );
+    }
+    for &word in words {
+        assert!(
+            (4..=24).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase()),
+            "Mục từ điển không hợp lệ: `{word}`"
+        );
+    }
+
+    assert!(is_english_word("dashboard"));
+    assert!(is_english_word("Dashboard"));
+    assert!(is_english_word("BROWSER"));
+    assert!(is_english_word("architecture"));
+    assert!(is_english_word("configuration"));
+    assert!(!is_english_word("tieengs"));
+    assert!(!is_english_word("this")); // tránh đụng `thí`
+    assert!(!is_english_word("as"));   // tránh đụng `á`
+    assert!(!is_english_word("mays")); // tránh đụng `máy`
+    assert!(!is_english_word("buns")); // tránh đụng `bún`
+
+    for word in [
+        "dashboard", "Dashboard", "BROWSER", "container", "function", "interface", "javascript",
+        "localhost", "password", "platform", "protocol", "register", "response", "selector",
+        "settings", "shutdown", "software", "storage", "unicode", "version", "widget", "windows",
+        "architecture", "configuration", "authentication", "authorization",
+    ] {
+        let lower = word.to_ascii_lowercase();
+        if is_english_word(&lower) {
+            assert_eq!(telex_old(word), word, "Từ điển phải bảo toàn nguyên dạng `{word}`");
+        }
+    }
+}
+
+#[test]
+fn test_42_escaped_tone_before_consonant_not_doubled() {
+    // Khi người dùng gõ lặp phím thanh để thoát dấu trước phụ âm (`ss` + `h`, `ff` + `r`),
+    // không được tự khôi phục thành 2 chữ `ss` / `ff` khi gặp nguyên âm ở âm tiết phía sau.
+    assert_eq!(telex_old("dasshboard"), "dashboard");
+    assert_eq!(telex_old("reffresh"), "refresh");
+
+    // Các từ tiếng Anh thực sự có phụ âm kép đứng NGAY TRƯỚC nguyên âm vẫn phải giữ nguyên.
+    for word in ["issue", "offer", "error", "array", "asset", "coffee", "message", "session"] {
+        assert_eq!(telex_old(word), word, "Từ tiếng Anh `{word}` phải giữ nguyên phụ âm kép");
+    }
+
+    // Sau khi đã thoát dấu `reff`, mọi ký tự sau `resh` phải là PassThrough (không nhảy Replace nữa).
+    let mut engine = Engine::new();
+    for ch in "reff".chars() {
+        let _ = engine.feed_key(ch, InputMethod::Telex, ToneStyle::Old);
+    }
+    for ch in "resh".chars() {
+        let action = engine.feed_key(ch, InputMethod::Telex, ToneStyle::Old);
+        assert_eq!(
+            action,
+            EngineAction::PassThrough,
+            "Ký tự `{ch}` sau `reff` phải đi thẳng PassThrough"
+        );
+    }
+    assert_eq!(engine.displayed(), "refresh");
+}
