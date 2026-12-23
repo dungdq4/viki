@@ -20,6 +20,7 @@ enum UserAppEvent {
     TrayIcon(TrayIconEvent),
     Menu(MenuEvent),
     HookToggledState,
+    QuickAddMacro(String),
 }
 
 #[cfg(windows)]
@@ -38,8 +39,10 @@ fn main() {
 
 #[cfg(windows)]
 fn run_app() -> Result<(), String> {
-    use crate::platform::macro_window::show_macro_manager_window;
-    use crate::platform::windows_hook::WindowsHookManager;
+    use crate::platform::macro_window::{
+        show_macro_manager_window, show_macro_manager_with_shortcut,
+    };
+    use crate::platform::windows_hook::{capture_word_at_cursor, WindowsHookManager};
 
     let config = Arc::new(SharedConfig::new(true, InputMethod::Telex, ToneStyle::Old));
 
@@ -62,7 +65,15 @@ fn run_app() -> Result<(), String> {
         let _ = proxy_hook.send_event(UserAppEvent::HookToggledState);
     });
     let notify_from_macro_ui = Arc::clone(&notify_ui);
-    let mut hook_manager = Some(WindowsHookManager::start(Arc::clone(&config), notify_ui)?);
+    let proxy_quick_macro = event_loop.create_proxy();
+    let on_quick_add_macro: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |word| {
+        let _ = proxy_quick_macro.send_event(UserAppEvent::QuickAddMacro(word));
+    });
+    let mut hook_manager = Some(WindowsHookManager::start(
+        Arc::clone(&config),
+        notify_ui,
+        on_quick_add_macro,
+    )?);
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -93,6 +104,18 @@ fn run_app() -> Result<(), String> {
             }
             Event::UserEvent(UserAppEvent::HookToggledState) => {
                 tray_controller.sync_visual_state(&config);
+            }
+            Event::UserEvent(UserAppEvent::QuickAddMacro(word)) => {
+                let captured = if word.trim().is_empty() {
+                    capture_word_at_cursor()
+                } else {
+                    Some(word)
+                };
+                show_macro_manager_with_shortcut(
+                    Arc::clone(&config),
+                    Some(Arc::clone(&notify_from_macro_ui)),
+                    captured.as_deref(),
+                );
             }
             Event::LoopDestroyed => {
                 if let Some(mut manager) = hook_manager.take() {

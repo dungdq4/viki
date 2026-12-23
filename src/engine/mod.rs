@@ -316,6 +316,11 @@ impl Engine {
     }
 
     #[inline]
+    pub fn on_space(&mut self) {
+        self.buffer.commit_word_with_space();
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         self.buffer.reset();
     }
@@ -323,6 +328,11 @@ impl Engine {
     #[inline]
     pub fn displayed(&self) -> &str {
         self.buffer.displayed()
+    }
+
+    #[inline]
+    pub fn latest_word_for_macro(&self) -> Option<String> {
+        self.buffer.latest_word_for_macro()
     }
 
     #[inline]

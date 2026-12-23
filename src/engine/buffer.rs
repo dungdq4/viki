@@ -7,6 +7,17 @@ use super::phonology::{
 use super::{EngineAction, InputMethod, SyllableSnapshot};
 
 const MAX_BUFFER_LEN: usize = 32;
+const MAX_HISTORY_WORDS: usize = 8;
+
+/// Bản chụp từ đã hoàn tất ngay trước dấu cách (`Space`), dùng để khôi phục khi người dùng
+/// bấm `Backspace` lùi lại qua dấu cách để bỏ dấu bổ sung.
+#[derive(Debug, Clone)]
+struct WordHistoryEntry {
+    raw_keys: Vec<char>,
+    displayed: String,
+    bypass_word: bool,
+    trailing_spaces: usize,
+}
 
 /// Bộ đệm âm tiết hiện tại, quản lý chuỗi phím gốc và kết quả hiển thị Unicode NFC.
 #[derive(Debug, Clone, Default)]
@@ -16,6 +27,7 @@ pub struct SyllableBuffer {
     overflowed: bool,
     bypass_word: bool,
     last_boundary_char: Option<char>,
+    history: Vec<WordHistoryEntry>,
 }
 
 impl SyllableBuffer {
@@ -26,16 +38,43 @@ impl SyllableBuffer {
             overflowed: false,
             bypass_word: false,
             last_boundary_char: None,
+            history: Vec::with_capacity(MAX_HISTORY_WORDS),
         }
     }
 
     #[inline]
-    pub fn reset(&mut self) {
+    fn clear_current_word(&mut self) {
         self.raw_keys.clear();
         self.displayed.clear();
         self.overflowed = false;
         self.bypass_word = false;
         self.last_boundary_char = None;
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.clear_current_word();
+        self.history.clear();
+    }
+
+    /// Lưu từ hiện tại vào lịch sử khi gặp dấu cách (`Space`), cho phép `Backspace` lùi lại bỏ dấu.
+    pub fn commit_word_with_space(&mut self) {
+        if !self.raw_keys.is_empty() && !self.overflowed {
+            if self.history.len() >= MAX_HISTORY_WORDS {
+                self.history.remove(0);
+            }
+            self.history.push(WordHistoryEntry {
+                raw_keys: self.raw_keys.clone(),
+                displayed: self.displayed.clone(),
+                bypass_word: self.bypass_word,
+                trailing_spaces: 1,
+            });
+        } else if self.raw_keys.is_empty() && !self.overflowed {
+            if let Some(last) = self.history.last_mut() {
+                last.trailing_spaces = last.trailing_spaces.saturating_add(1);
+            }
+        }
+        self.clear_current_word();
     }
 
     #[inline]
@@ -48,6 +87,15 @@ impl SyllableBuffer {
         &self.displayed
     }
 
+    /// Lấy từ đang gõ hoặc từ gần nhất trước dấu cách (`Space`) để điền nhanh vào Bảng gõ tắt.
+    pub fn latest_word_for_macro(&self) -> Option<String> {
+        if !self.displayed.is_empty() {
+            Some(self.displayed.clone())
+        } else {
+            self.history.last().map(|entry| entry.displayed.clone())
+        }
+    }
+
     #[inline]
     pub fn is_word_char(ch: char, method: InputMethod) -> bool {
         match method {
@@ -58,9 +106,13 @@ impl SyllableBuffer {
 
     pub fn feed_key(&mut self, ch: char, method: InputMethod, tone_style: ToneStyle) -> EngineAction {
         if !Self::is_word_char(ch, method) {
-            self.reset();
-            if !ch.is_whitespace() {
-                self.last_boundary_char = Some(ch);
+            if ch == ' ' {
+                self.commit_word_with_space();
+            } else {
+                self.reset();
+                if !ch.is_whitespace() {
+                    self.last_boundary_char = Some(ch);
+                }
             }
             return EngineAction::PassThrough;
         }
@@ -112,12 +164,24 @@ impl SyllableBuffer {
             self.displayed.pop();
             self.raw_keys.pop();
             if self.displayed.is_empty() {
-                self.reset();
+                self.clear_current_word();
             }
             return EngineAction::PassThrough;
         }
         if self.displayed.is_empty() {
             self.raw_keys.clear();
+            if let Some(last) = self.history.last_mut() {
+                if last.trailing_spaces > 0 {
+                    last.trailing_spaces -= 1;
+                    if last.trailing_spaces == 0 {
+                        if let Some(entry) = self.history.pop() {
+                            self.raw_keys = entry.raw_keys;
+                            self.displayed = entry.displayed;
+                            self.bypass_word = entry.bypass_word;
+                        }
+                    }
+                }
+            }
             return EngineAction::PassThrough;
         }
 
@@ -125,7 +189,7 @@ impl SyllableBuffer {
         let mut remaining: Vec<char> = old_displayed.chars().collect();
         remaining.pop();
         if remaining.is_empty() {
-            self.reset();
+            self.clear_current_word();
             return EngineAction::PassThrough;
         }
 
@@ -741,7 +805,10 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
         }
     }
 
-    if method == InputMethod::Telex && is_english_word(&raw_string) {
+    // Chỉ cho phép từ điển tiếng Anh ghi đè ngay ở nhánh thoát dấu (`any_escaped == true`,
+    // ví dụ `password`, `passport`, `offline`) để tuyệt đối không làm hỏng các âm tiết tiếng Việt
+    // có dấu mũ hợp lệ như `theem` -> `thêm`, `treen` -> `trên`, `been` -> `bên`, `soong` -> `sông`.
+    if method == InputMethod::Telex && any_escaped && is_english_word(&raw_string) {
         return EvalResult {
             rendered: raw_string,
             parsed: None,
@@ -834,9 +901,7 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
         };
     }
 
-    if method == InputMethod::Telex
-        && (is_english_st_pattern(raw_keys, &slots, tone) || is_english_word(&raw_string))
-    {
+    if method == InputMethod::Telex && is_english_st_pattern(raw_keys, &slots, tone) {
         return EvalResult {
             rendered: raw_string,
             parsed: None,
@@ -852,8 +917,8 @@ fn evaluate_raw_keys(raw_keys: &[char], method: InputMethod, tone_style: ToneSty
                 should_bypass: false,
             };
         }
-        let should_bypass =
-            method == InputMethod::Telex && has_definitive_non_vn_final(&parsed.end_slots);
+        let should_bypass = method == InputMethod::Telex
+            && (has_definitive_non_vn_final(&parsed.end_slots) || is_english_word(&raw_string));
         return EvalResult {
             rendered: raw_string,
             parsed: None,

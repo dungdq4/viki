@@ -6,14 +6,16 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM};
-use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN,
     VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
     VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_PERIOD,
     VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
@@ -36,6 +38,7 @@ struct HookThreadState {
     config: Arc<SharedConfig>,
     cached_macros: Arc<MacroTable>,
     notify_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_quick_add_macro: Option<Arc<dyn Fn(String) + Send + Sync>>,
     last_epoch: usize,
     last_foreground_hwnd: HWND,
     ctrl_shift_armed: bool,
@@ -51,6 +54,7 @@ impl HookThreadState {
             config: cfg,
             cached_macros: macros,
             notify_ui: None,
+            on_quick_add_macro: None,
             last_epoch: 0,
             last_foreground_hwnd: null_mut(),
             ctrl_shift_armed: false,
@@ -88,6 +92,7 @@ impl WindowsHookManager {
     pub fn start(
         config: Arc<SharedConfig>,
         notify_ui: Arc<dyn Fn() + Send + Sync>,
+        on_quick_add_macro: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, String> {
         let hook_thread_id = Arc::new(AtomicU32::new(0));
         let thread_id_clone = Arc::clone(&hook_thread_id);
@@ -105,6 +110,7 @@ impl WindowsHookManager {
                     st.cached_macros = config.macro_table();
                     st.config = config;
                     st.notify_ui = Some(notify_ui);
+                    st.on_quick_add_macro = Some(on_quick_add_macro);
                     st.last_foreground_hwnd = GetForegroundWindow();
                 });
 
@@ -274,6 +280,18 @@ unsafe extern "system" fn low_level_keyboard_proc(
             return true;
         }
 
+        // Phím tắt toàn cục `Ctrl + Alt + M`: lấy nhanh từ vừa gõ đưa vào Bảng gõ tắt
+        if is_keydown && ctrl_down && alt_down && !win_down && vk == b'M' as u16 {
+            st.ctrl_shift_armed = false;
+            let word = st.engine.latest_word_for_macro().unwrap_or_default();
+            st.engine.reset();
+            mark_swallowed(&mut st.swallowed_vks, vk);
+            if let Some(cb) = &st.on_quick_add_macro {
+                cb(word);
+            }
+            return true;
+        }
+
         if is_keyup {
             if (vk as usize) < st.swallowed_vks.len() && st.swallowed_vks[vk as usize] {
                 st.swallowed_vks[vk as usize] = false;
@@ -289,6 +307,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let vn_enabled = st.config.is_enabled();
         let macro_active = st.config.is_macro_enabled()
             && (vn_enabled || st.config.is_macro_in_english_mode());
+
+        // Khi đang focus vào cửa sổ Bảng gõ tắt của chính Viki, nhường toàn bộ xử lý gõ tiếng Việt
+        // trực tiếp cho `edit_subclass_proc` để tránh xử lý kép và đảm bảo luôn gõ dấu mượt mà.
+        if crate::platform::macro_window::is_macro_window_hwnd(st.last_foreground_hwnd) {
+            return false;
+        }
 
         if !vn_enabled && !macro_active {
             if !st.engine.is_empty() {
@@ -331,7 +355,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     return true;
                 }
             }
-            st.engine.reset();
+            if vn_enabled {
+                st.engine.on_space();
+            } else {
+                st.engine.reset();
+            }
             return false;
         }
 
@@ -489,6 +517,195 @@ unsafe fn read_clipboard_unicode_text() -> Option<String> {
     }
     let _ = CloseClipboard();
     result
+}
+
+unsafe fn write_clipboard_unicode_text(text: &str) {
+    if OpenClipboard(null_mut()) == 0 {
+        return;
+    }
+    let _ = EmptyClipboard();
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * size_of::<u16>();
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+    if !hmem.is_null() {
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(CF_UNICODETEXT_FMT, hmem);
+        }
+    }
+    let _ = CloseClipboard();
+}
+
+unsafe fn clear_clipboard() {
+    if OpenClipboard(null_mut()) == 0 {
+        return;
+    }
+    let _ = EmptyClipboard();
+    let _ = CloseClipboard();
+}
+
+#[inline]
+fn push_vk_down(inputs: &mut Vec<INPUT>, vk: u16) {
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: 0,
+                time: 0,
+                dwExtraInfo: VIKI_EXTRA_INFO,
+            },
+        },
+    });
+}
+
+#[inline]
+fn push_vk_up(inputs: &mut Vec<INPUT>, vk: u16) {
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: VIKI_EXTRA_INFO,
+            },
+        },
+    });
+}
+
+unsafe fn send_inputs(inputs: &[INPUT]) {
+    if !inputs.is_empty() {
+        let _ = SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+#[inline]
+fn push_vk_pair_ext(inputs: &mut Vec<INPUT>, vk: u16) {
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYEVENTF_EXTENDEDKEY,
+                time: 0,
+                dwExtraInfo: VIKI_EXTRA_INFO,
+            },
+        },
+    });
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: VIKI_EXTRA_INFO,
+            },
+        },
+    });
+}
+
+#[inline]
+fn clean_single_word(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    if token.is_empty() || token.contains(char::is_whitespace) || token.chars().count() > 32 {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// Lấy từ đang được bôi đen hoặc nằm ngay tại vị trí con trỏ trong ứng dụng đích
+/// (gọi từ luồng UI chính, KHÔNG gọi bên trong callback `WH_KEYBOARD_LL`).
+/// Tự động sao lưu và khôi phục lại nội dung Clipboard cũ của người dùng.
+pub fn capture_word_at_cursor() -> Option<String> {
+    unsafe {
+        let backup = read_clipboard_unicode_text();
+
+        // Chờ người dùng nhả phím Alt (tối đa ~400ms) và gửi Alt-Up để ứng dụng đích
+        // không nhận nhầm tổ hợp tiếp theo thành Ctrl+Alt+C.
+        for _ in 0..40 {
+            if !is_key_pressed(VK_MENU) && !is_key_pressed(VK_LMENU) && !is_key_pressed(VK_RMENU) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut release_mods = Vec::with_capacity(6);
+        push_vk_up(&mut release_mods, VK_MENU);
+        push_vk_up(&mut release_mods, VK_LMENU);
+        push_vk_up(&mut release_mods, VK_RMENU);
+        push_vk_up(&mut release_mods, VK_SHIFT);
+        push_vk_up(&mut release_mods, VK_LSHIFT);
+        push_vk_up(&mut release_mods, VK_RSHIFT);
+        send_inputs(&release_mods);
+        thread::sleep(std::time::Duration::from_millis(20));
+
+        // 1. Thử copy vùng đang bôi đen (nếu có).
+        clear_clipboard();
+        let mut copy_inputs = Vec::with_capacity(4);
+        push_vk_down(&mut copy_inputs, VK_CONTROL);
+        push_vk_pair(&mut copy_inputs, b'C' as u16);
+        push_vk_up(&mut copy_inputs, VK_CONTROL);
+        send_inputs(&copy_inputs);
+        thread::sleep(std::time::Duration::from_millis(75));
+
+        let step1 = read_clipboard_unicode_text().unwrap_or_default();
+        let mut result = clean_single_word(&step1);
+
+        // 2. Nếu chưa bôi đen từ nào (hoặc trình soạn thảo như VS Code tự copy cả dòng khi không chọn)
+        //    -> chọn đúng 1 từ ngay trước con trỏ bằng Ctrl+Shift+Left (kèm KEYEVENTF_EXTENDEDKEY).
+        if result.is_none() {
+            clear_clipboard();
+            let mut select_copy = Vec::with_capacity(8);
+            push_vk_down(&mut select_copy, VK_CONTROL);
+            push_vk_down(&mut select_copy, VK_SHIFT);
+            push_vk_pair_ext(&mut select_copy, VK_LEFT);
+            push_vk_up(&mut select_copy, VK_SHIFT);
+            push_vk_pair(&mut select_copy, b'C' as u16);
+            push_vk_up(&mut select_copy, VK_CONTROL);
+            send_inputs(&select_copy);
+            thread::sleep(std::time::Duration::from_millis(80));
+
+            let step2 = read_clipboard_unicode_text().unwrap_or_default();
+            result = clean_single_word(&step2);
+
+            // Bỏ vùng chọn để trả lại vị trí con trỏ bình thường trong ứng dụng đích.
+            let mut unselect = Vec::with_capacity(2);
+            push_vk_pair_ext(&mut unselect, VK_RIGHT);
+            send_inputs(&unselect);
+        }
+
+        // Khôi phục lại Clipboard cũ của người dùng.
+        if let Some(prev) = backup {
+            write_clipboard_unicode_text(&prev);
+        } else {
+            clear_clipboard();
+        }
+
+        // Đảm bảo nhả toàn bộ phím bổ trợ (Ctrl/Alt/Shift trái-phải) để không bị kẹt trạng thái
+        // khiến người dùng không gõ được tiếng Việt ngay sau khi cửa sổ Bảng gõ tắt mở lên.
+        let mut final_release = Vec::with_capacity(9);
+        for vk in [
+            VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU, VK_SHIFT,
+            VK_LSHIFT, VK_RSHIFT,
+        ] {
+            push_vk_up(&mut final_release, vk);
+        }
+        send_inputs(&final_release);
+
+        result
+    }
 }
 
 #[inline]

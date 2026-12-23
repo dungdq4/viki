@@ -55,7 +55,7 @@ impl SystemTrayController {
             config.is_macro_in_english_mode(),
             None,
         );
-        let item_open_macro = MenuItem::new("Bảng gõ tắt...", true, None);
+        let item_open_macro = MenuItem::new("Bảng gõ tắt... (Ctrl+Alt+M)", true, None);
         let open_macro_id = item_open_macro.id().clone();
 
         let item_autostart =

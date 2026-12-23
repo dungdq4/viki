@@ -3,6 +3,7 @@ use std::fs;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Once};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -22,28 +23,40 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL, MEASUREITEMSTRUCT, ODS_SELECTED,
+    DRAWITEMSTRUCT, EM_GETSEL, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL, MEASUREITEMSTRUCT,
+    ODS_SELECTED,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_TAB,
+    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, LoadIconW,
     MessageBoxW, MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, BS_OWNERDRAW, EN_CHANGE, GWLP_WNDPROC,
-    HMENU, IDC_ARROW, LBN_DBLCLK, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    SetWindowTextW, ShowWindow, BS_OWNERDRAW, EN_CHANGE, GWLP_WNDPROC, HMENU, IDC_ARROW,
+    LBN_DBLCLK, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+    LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
     SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_MEASUREITEM,
-    WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
-    WS_VISIBLE, WS_VSCROLL,
+    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_MEASUREITEM, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WNDCLASSW,
+    WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::engine::{MacroTable, SharedConfig, ShortcutHint};
+use crate::engine::{Engine, EngineAction, MacroTable, SharedConfig, ShortcutHint};
+
+/// HWND của cửa sổ Bảng gõ tắt (0 nếu đang đóng), để luồng `WH_KEYBOARD_LL` nhường xử lý
+/// gõ tiếng Việt trực tiếp cho `edit_subclass_proc` bên trong cửa sổ này.
+static MACRO_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[inline]
+pub fn is_macro_window_hwnd(hwnd: HWND) -> bool {
+    let active = MACRO_WINDOW_HWND.load(Ordering::Acquire);
+    active != 0 && (hwnd as isize) == active
+}
 
 const CLASS_NAME: &str = "VikiFluentMacroStudioClass";
 
@@ -152,9 +165,11 @@ struct MacroStudioState {
 
     config: Option<Arc<SharedConfig>>,
     notify_tray: Option<Arc<dyn Fn() + Send + Sync>>,
+    local_engine: Engine,
     filtered_pairs: Vec<(String, String)>,
     total_count: usize,
     is_updating_existing: bool,
+    pending_focus_expansion: bool,
     status: StatusBanner,
 }
 
@@ -187,9 +202,11 @@ impl Default for MacroStudioState {
             orig_listbox_proc: None,
             config: None,
             notify_tray: None,
+            local_engine: Engine::new(),
             filtered_pairs: Vec::new(),
             total_count: 0,
             is_updating_existing: false,
+            pending_focus_expansion: false,
             status: StatusBanner::default(),
         }
     }
@@ -219,11 +236,23 @@ pub fn show_macro_manager_window(
     config: Arc<SharedConfig>,
     notify_tray: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    show_macro_manager_with_shortcut(config, notify_tray, None);
+}
+
+/// Mở hoặc đưa cửa sổ Bảng Gõ Tắt lên tiền cảnh và điền sẵn từ viết tắt nhanh (nếu có).
+pub fn show_macro_manager_with_shortcut(
+    config: Arc<SharedConfig>,
+    notify_tray: Option<Arc<dyn Fn() + Send + Sync>>,
+    prefill_shortcut: Option<&str>,
+) {
     unsafe {
         let existing = STUDIO_UI.with(|c| c.borrow().hwnd);
         if !existing.is_null() && IsWindow(existing) != 0 {
             ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
+            if let Some(word) = prefill_shortcut {
+                apply_prefill_shortcut(word);
+            }
             return;
         }
 
@@ -296,8 +325,41 @@ pub fn show_macro_manager_window(
             );
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
+            if let Some(word) = prefill_shortcut {
+                apply_prefill_shortcut(word);
+            }
         }
     }
+}
+
+unsafe fn apply_prefill_shortcut(word: &str) {
+    let trimmed = word.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let (edit_shortcut, edit_expansion, cfg_opt) = STUDIO_UI.with(|c| {
+        let mut st = c.borrow_mut();
+        st.pending_focus_expansion = true;
+        (st.edit_shortcut, st.edit_expansion, st.config.clone())
+    });
+    if edit_shortcut.is_null() || edit_expansion.is_null() {
+        return;
+    }
+
+    set_control_text(edit_shortcut, trimmed);
+    let existing_val = cfg_opt.and_then(|cfg| cfg.macro_table().expand(trimmed));
+    match existing_val {
+        Some(val) => {
+            set_control_text(edit_expansion, &val);
+            let len = val.encode_utf16().count() as isize;
+            SendMessageW(edit_expansion, EM_SETSEL, 0, len);
+        }
+        None => {
+            set_control_text(edit_expansion, "");
+        }
+    }
+    update_live_shortcut_hint();
+    SetFocus(edit_expansion);
 }
 
 unsafe extern "system" fn studio_wnd_proc(
@@ -307,7 +369,27 @@ unsafe extern "system" fn studio_wnd_proc(
     l_param: LPARAM,
 ) -> LRESULT {
     match msg {
+        // Khi cửa sổ được kích hoạt sau Ctrl+Alt+M, đảm bảo con trỏ luôn nằm ở ô "Nội dung thay thế".
+        0x0006 /* WM_ACTIVATE */ => {
+            if (w_param & 0xFFFF) != 0 {
+                let target = STUDIO_UI.with(|c| {
+                    let mut st = c.borrow_mut();
+                    if st.pending_focus_expansion {
+                        st.pending_focus_expansion = false;
+                        st.edit_expansion
+                    } else {
+                        null_mut()
+                    }
+                });
+                if !target.is_null() {
+                    SetFocus(target);
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
         WM_CREATE => {
+            MACRO_WINDOW_HWND.store(hwnd as isize, Ordering::Release);
             init_window_controls(hwnd);
             refresh_filtered_list(None);
             layout_controls(hwnd);
@@ -381,6 +463,7 @@ unsafe extern "system" fn studio_wnd_proc(
             0
         }
         WM_DESTROY => {
+            MACRO_WINDOW_HWND.store(0, Ordering::Release);
             cleanup_gdi_resources();
             0
         }
@@ -568,10 +651,12 @@ unsafe extern "system" fn edit_subclass_proc(
     if msg == WM_KEYDOWN {
         let vk = w_param as u16;
         if vk == VK_RETURN && (hwnd == edit_s || hwnd == edit_e) {
+            STUDIO_UI.with(|c| c.borrow_mut().local_engine.reset());
             SendMessageW(parent, WM_COMMAND, ID_BTN_ADD_SAVE, 0);
             return 0;
         }
         if vk == VK_TAB {
+            STUDIO_UI.with(|c| c.borrow_mut().local_engine.reset());
             let next = if hwnd == edit_s {
                 edit_e
             } else if hwnd == edit_e {
@@ -586,6 +671,7 @@ unsafe extern "system" fn edit_subclass_proc(
             return 0;
         }
         if vk == VK_ESCAPE {
+            STUDIO_UI.with(|c| c.borrow_mut().local_engine.reset());
             if hwnd == edit_q && !read_control_text(edit_q).is_empty() {
                 set_control_text(edit_q, "");
                 return 0;
@@ -595,13 +681,91 @@ unsafe extern "system" fn edit_subclass_proc(
             let _ = SetFocus(edit_s);
             return 0;
         }
+
+        let ctrl_down = (GetKeyState(VK_CONTROL as i32) & 0x8000u16 as i16) != 0;
+        let alt_down = (GetKeyState(VK_MENU as i32) & 0x8000u16 as i16) != 0;
+        if ctrl_down || alt_down {
+            STUDIO_UI.with(|c| c.borrow_mut().local_engine.reset());
+        } else if vk == VK_BACK {
+            let cfg_opt = STUDIO_UI.with(|c| c.borrow().config.clone());
+            if let Some(cfg) = cfg_opt {
+                if cfg.is_enabled() {
+                    let action = STUDIO_UI.with(|c| {
+                        c.borrow_mut()
+                            .local_engine
+                            .on_backspace(cfg.input_method(), cfg.tone_style())
+                    });
+                    if let EngineAction::Replace { backspaces, text } = action {
+                        apply_edit_replacement(hwnd, backspaces, &text);
+                        return 0;
+                    }
+                } else {
+                    STUDIO_UI.with(|c| c.borrow_mut().local_engine.reset());
+                }
+            }
+        } else if vk == VK_SPACE {
+            STUDIO_UI.with(|c| c.borrow_mut().local_engine.on_space());
+        } else if matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_DELETE) {
+            STUDIO_UI.with(|c| c.borrow_mut().local_engine.reset());
+        }
     }
-    // Chặn tiếng "ding" của Windows khi nhấn Enter/Tab trên ô EDIT 1 dòng
-    if msg == WM_CHAR && matches!(w_param as u8, b'\r' | b'\t' | 0x1B) {
+
+    if matches!(msg, WM_LBUTTONDOWN | WM_SETFOCUS | WM_KILLFOCUS) {
+        STUDIO_UI.with(|c| c.borrow_mut().local_engine.reset());
+    }
+
+    // Chặn tiếng "ding" của Windows khi nhấn Enter/Tab/Escape trên ô EDIT 1 dòng
+    if msg == WM_CHAR && matches!(w_param, 0x0D | 0x09 | 0x1B) {
         return 0;
     }
 
+    // Xử lý gõ tiếng Việt trực tiếp (Telex / VNI) trong mọi ô EDIT của Bảng gõ tắt
+    // để không phụ thuộc `SendInput` của `WH_KEYBOARD_LL`.
+    if msg == WM_CHAR {
+        let ctrl_down = (GetKeyState(VK_CONTROL as i32) & 0x8000u16 as i16) != 0;
+        let alt_down = (GetKeyState(VK_MENU as i32) & 0x8000u16 as i16) != 0;
+        if !ctrl_down && !alt_down {
+            if let Some(ch) = char::from_u32(w_param as u32) {
+                if !ch.is_control() && ch != ' ' {
+                    let cfg_opt = STUDIO_UI.with(|c| c.borrow().config.clone());
+                    if let Some(cfg) = cfg_opt {
+                        if cfg.is_enabled() {
+                            let action = STUDIO_UI.with(|c| {
+                                c.borrow_mut().local_engine.feed_key(
+                                    ch,
+                                    cfg.input_method(),
+                                    cfg.tone_style(),
+                                )
+                            });
+                            if let EngineAction::Replace { backspaces, text } = action {
+                                apply_edit_replacement(hwnd, backspaces, &text);
+                                return 0;
+                            }
+                        } else {
+                            STUDIO_UI.with(|c| c.borrow_mut().local_engine.reset());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     CallWindowProcW(orig_proc, hwnd, msg, w_param, l_param)
+}
+
+unsafe fn apply_edit_replacement(edit_hwnd: HWND, backspaces: usize, text: &str) {
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    SendMessageW(
+        edit_hwnd,
+        EM_GETSEL,
+        &mut start as *mut u32 as WPARAM,
+        &mut end as *mut u32 as LPARAM,
+    );
+    let new_start = start.saturating_sub(backspaces as u32);
+    SendMessageW(edit_hwnd, EM_SETSEL, new_start as WPARAM, end as LPARAM);
+    let wide = to_wide(text);
+    SendMessageW(edit_hwnd, EM_REPLACESEL, 1, wide.as_ptr() as LPARAM);
 }
 
 unsafe extern "system" fn listbox_subclass_proc(

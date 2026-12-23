@@ -637,3 +637,61 @@ fn test_42_escaped_tone_before_consonant_not_doubled() {
     }
     assert_eq!(engine.displayed(), "refresh");
 }
+
+#[test]
+fn test_43_backspace_across_space_restores_previous_word() {
+    // Gõ quên bỏ dấu -> nhấn Space -> Backspace lùi qua dấu cách -> bỏ dấu bổ sung bình thường
+    assert_eq!(telex_old("tien \x08es"), "tiến");
+    assert_eq!(telex_old("chao \x08f"), "chào");
+    assert_eq!(telex_old("duong \x08wdf"), "đường");
+
+    // Xử lý nhiều dấu cách liên tiếp trước khi Backspace
+    assert_eq!(telex_old("viet  \x08\x08ej"), "việt");
+
+    // Lùi xuyên qua nhiều từ đã gõ để sửa từ trước đó
+    assert_eq!(telex_old("xin chao \x08\x08\x08\x08\x08\x08"), "xin");
+}
+
+#[test]
+fn test_44_latest_word_for_macro_quick_add() {
+    let mut engine = Engine::new();
+    assert_eq!(engine.latest_word_for_macro(), None);
+
+    // Đang gõ dở một từ -> lấy chính từ đó
+    for ch in "dashboard".chars() {
+        let _ = engine.feed_key(ch, InputMethod::Telex, ToneStyle::Old);
+    }
+    assert_eq!(engine.latest_word_for_macro().as_deref(), Some("dashboard"));
+
+    // Đã bấm Space kết thúc từ -> vẫn lấy được từ gần nhất trong lịch sử
+    engine.on_space();
+    assert_eq!(engine.latest_word_for_macro().as_deref(), Some("dashboard"));
+
+    // Gõ từ mới có dấu tiếng Việt -> ưu tiên từ đang gõ
+    for ch in "chaof".chars() {
+        let _ = engine.feed_key(ch, InputMethod::Telex, ToneStyle::Old);
+    }
+    assert_eq!(engine.latest_word_for_macro().as_deref(), Some("chào"));
+
+    // Sau khi reset hoàn toàn (click chuột / đổi cửa sổ) -> rỗng
+    engine.reset();
+    assert_eq!(engine.latest_word_for_macro(), None);
+}
+
+#[test]
+fn test_45_vietnamese_circumflex_words_not_blocked_by_english_dict() {
+    // Các từ tiếng Việt hợp lệ có tiền tố trùng từ tiếng Anh (`thee`, `tree`, `been`, `teen`,
+    // `queen`, `moon`, `noon`, `soon`, `room`, `root`, `seem`, `seen`) tuyệt đối không bị chặn.
+    assert_eq!(telex_old("theem"), "thêm");
+    assert_eq!(telex_old("treen"), "trên");
+    assert_eq!(telex_old("been"), "bên");
+    assert_eq!(telex_old("teen"), "tên");
+    assert_eq!(telex_old("queen"), "quên");
+    assert_eq!(telex_old("moon"), "môn");
+    assert_eq!(telex_old("soong"), "sông");
+    assert_eq!(telex_old("noong"), "nông");
+    assert_eq!(telex_old("seenh"), "sênh");
+
+    // Các từ tiếng Anh có phụ âm kép (`password`, `passport`, `offline`) vẫn giữ nguyên.
+    assert_eq!(telex_old("password"), "password");
+}
